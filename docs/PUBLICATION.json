@@ -1,0 +1,20 @@
+{
+  "publication": "source-preview-2026-10-30",
+  "firmware_source_version": "0.10.1-dev1",
+  "mac_source_version": "0.9.6/build22",
+  "license": "PolyForm-Noncommercial-1.0.0; third-party exceptions in THIRD-PARTY-NOTICES.md",
+  "public_changes": [
+    "public documentation and licensing",
+    "synthetic test identifiers and title",
+    "Noto Sans CJK SC OFL bitmap glyph subset",
+    "explicit font-source argument",
+    "M5Unified battery approximation attribution",
+    "obsolete private-era packager omitted"
+  ],
+  "binary_packages_in_repository": false,
+  "physical_validation_pending": [
+    "public Noto glyphs on device",
+    "deep standby and wake/reconnect",
+    "one-hour idle poweroff and sleep current"
+  ]
+}

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.suncodexiot.input-trace</string>
+<key>CFBundleName</key><string>StickC Passive Input Trace</string>
+<key>NSBluetoothAlwaysUsageDescription</key><string>Observe timing of the known StickC input notifications without sending controller commands.</string>
+</dict></plist>

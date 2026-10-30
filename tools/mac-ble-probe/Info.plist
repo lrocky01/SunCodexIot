@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>local.suncodexiot.ble-probe</string>
+    <key>CFBundleName</key><string>StickC BLE Probe</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Connect to your StickC test firmware to verify BLE status and commands alongside HFP audio.</string>
+</dict></plist>

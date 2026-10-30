@@ -1,0 +1,5 @@
+Copyright (c) 2014-2021 Adobe (http://www.adobe.com/).
+
+Source: copyright name record embedded in NotoSansCJKsc-Regular.otf.
+Glyph data is licensed under the SIL Open Font License 1.1; see OFL.txt.
+The generated bitmap subset is named probe_font / probe_battery_font.

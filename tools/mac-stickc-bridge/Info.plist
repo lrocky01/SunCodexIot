@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.suncodexiot.stickc-bridge</string>
+<key>CFBundleExecutable</key><string>StickCBridge</string>
+<key>CFBundleName</key><string>SunCodexIot</string>
+<key>CFBundleDisplayName</key><string>SunCodexIot</string>
+<key>CFBundleVersion</key><string>22</string>
+<key>CFBundleShortVersionString</key><string>0.9.6</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>LSMinimumSystemVersion</key><string>14.2</string>
+<key>LSUIElement</key><true/>
+<key>LSMultipleInstancesProhibited</key><true/>
+<key>NSBluetoothAlwaysUsageDescription</key><string>连接已配对的 StickC 控制器，接收实体摇杆、中心键及A/B按键，支持鼠标控制、原生听写与用户短按A发送当前草稿。</string>
+</dict></plist>

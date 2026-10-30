@@ -1,0 +1,12 @@
+Required Notice: Copyright (c) 2026 lrocky01 (https://github.com/lrocky01)
+
+SunCodexIot original project code is licensed under the PolyForm Noncommercial
+License 1.0.0 in LICENSE. Commercial use outside that license's permitted
+purposes requires a separate written license from lrocky01.
+See COMMERCIAL-LICENSE.md for the request process.
+
+Third-party materials retain their own licenses; see THIRD-PARTY-NOTICES.md.
+In particular, the generated embedded Noto Sans CJK glyph subset is distributed
+under the SIL Open Font License 1.1, not under the project's noncommercial terms.
+The battery-level approximation derived from M5Unified retains its MIT license;
+see third_party/m5unified/LICENSE and THIRD-PARTY-NOTICES.md.
