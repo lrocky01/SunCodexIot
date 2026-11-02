@@ -3,7 +3,7 @@ import CoreBluetooth
 
 // Passive ADC reader. Never subscribes to input/PTT or writes a control command.
 final class PowerProbe: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    let expected = UUID(uuidString: "D6FDB0AD-B1FE-FDF3-F6D0-6F325DE24EEC")!
+    let expected = UUID(uuidString: UserDefaults(suiteName:"local.suncodexiot.stickc-bridge")?.string(forKey:"controllerPeripheralID") ?? "") ?? UUID(uuidString:"00000000-0000-0000-0000-000000000000")!
     let serviceID = CBUUID(string: "4c430001-7a83-4ab1-b0ef-c073c7587701")
     let powerID = CBUUID(string: "4c430006-7a83-4ab1-b0ef-c073c7587701")
     var central: CBCentralManager!

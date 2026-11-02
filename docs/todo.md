@@ -7,3 +7,10 @@
 - Source-only preview: Public Noto glyphs were rendered and compiled but not flashed to a real device. Deep standby, A wake/reconnect, one-hour automatic shutdown and sleep-current qualification remain pending.
 - Privacy: New root history; no private development history, conversation identifiers, local user paths, hardware serials, raw logs, recordings, NVS, credentials, SDK or prebuilt installation binaries.
 - Runtime: Publication performs no install, flash, app restart, permission change or device sampling.
+
+## Mac reconnect update 2026-11-02
+
+- Status: Completed source preparation and verification; this update is identified by the mac-v0.9.7 publication tag.
+- Scope: Mac0.9.7/build23 connection cleanup, HFP-first recovery, stale callback/retry isolation and original safety thresholds. Firmware, fonts, license and running installed application are unchanged.
+- Privacy: Current tree removes previously missed developer device binding constants, including diagnostic tools; public history is not rewritten. No private incident logs, process identifiers or conversation metadata copied.
+- Validation: Public Mac core/reconnect regression tests, invalid/unconfigured binding checks, optimized Mac build/signature and both optional diagnostic-tool builds passed. Privacy and local link review passed; push main and mac-v0.9.7 together and verify the remote refs.

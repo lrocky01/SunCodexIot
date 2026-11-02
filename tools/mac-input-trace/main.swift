@@ -30,7 +30,7 @@ final class ClockState {
 final class Trace: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     let queue = DispatchQueue(label:"StickC.passive-input",qos:.userInitiated)
     let clocks = ClockState()
-    let id = UUID(uuidString:"D6FDB0AD-B1FE-FDF3-F6D0-6F325DE24EEC")!
+    let id = UUID(uuidString: UserDefaults(suiteName:"local.suncodexiot.stickc-bridge")?.string(forKey:"controllerPeripheralID") ?? "") ?? UUID(uuidString:"00000000-0000-0000-0000-000000000000")!
     let service = CBUUID(string:"4c430001-7a83-4ab1-b0ef-c073c7587701")
     let input = CBUUID(string:"4c430005-7a83-4ab1-b0ef-c073c7587701")
     var central: CBCentralManager!, device: CBPeripheral?

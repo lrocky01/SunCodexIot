@@ -14,3 +14,4 @@ xcrun swiftc -warnings-as-errors "$root/tools/mac-input-trace/TraceBuffer.swift"
  "$root/tools/mac-stickc-bridge/tests/telemetry.swift" \
  "$root/tools/mac-stickc-bridge/tests/controller.swift" "$root/tools/mac-stickc-bridge/tests/main.swift" -o "$out/test_mac_ptt"
 "$out/test_mac_ptt"
+bash "$root/tools/test-mac-reconnect.sh"

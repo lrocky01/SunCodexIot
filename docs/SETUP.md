@@ -34,7 +34,31 @@ bash tools/idf.sh esptool --chip esp32 --port "$STICKC_PORT" --baud 115200 \
 
 ## Mac 与日常验证
 
-按 README 构建和安装 App；它不会自动开启控制。配对手柄，授权系统所需权限，设置 Codex 按住听写快捷键，再启用控制。
+### Mac本机设备绑定
+
+Mac伴随程序和可选诊断工具从本机偏好读取设备标识，不在公开源码内保存真实地址或标识。新用户须先绑定自己的手柄；不要将这些值提交到仓库。
+
+1. 将自己的手柄开机，在系统蓝牙设置中配对并连接HFP。可用 `system_profiler SPBluetoothDataType` 查看该手柄的设备地址，注意不是Mac蓝牙控制器的地址。
+2. 退出伴随程序，确保没有其他手柄采集器。构建并短时运行设备探测工具，在需要时长按手柄B打开配对窗口：
+
+```sh
+bash tools/build-mac-ble-probe.sh
+firmware/hfp-ble-probe/build/mac/mac-ble-probe --seconds 15
+```
+
+工具会扫描指定服务并打印所发现设备的名称及 `id=`。请仅对自己已确认的手柄进行此步骤，系统出现配对提示时核对设备；不要对未知设备确认配对。探测结束退出后，将手柄的设备地址和这台Mac上的BLE UUID写入本机偏好：
+
+```sh
+# 下列值为示例，必须替换成自己的手柄地址和本机查询出的UUID。
+defaults write local.suncodexiot.stickc-bridge controllerBluetoothAddress -string "AA:BB:CC:DD:EE:FF"
+defaults write local.suncodexiot.stickc-bridge controllerPeripheralID -string "11111111-2222-4333-8444-555555555555"
+```
+
+3. 按README构建、安装并启动App。更换手柄或Mac后重新绑定，修改偏好后重启App生效。空值、占位零地址或零UUID不会启动连接。可选功耗和输入诊断工具同样使用该本机UUID，默认不运行。
+
+### 功能验证
+
+App不会自动开启控制。授权系统所需权限、设置Codex按住听写快捷键后启用控制。
 
 - 先关闭倾斜，只试摇杆四向、松手停止和中心单击。
 - 双击 B，以舒服握姿静止定中心，验证倾斜四向和回中停止。

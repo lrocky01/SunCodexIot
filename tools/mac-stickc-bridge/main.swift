@@ -13,7 +13,14 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     let pttID = CBUUID(string: "4c430004-7a83-4ab1-b0ef-c073c7587701")
     let inputID = CBUUID(string: "4c430005-7a83-4ab1-b0ef-c073c7587701")
     let observe = CommandLine.arguments.contains("--observe")
-    let expectedID = UUID(uuidString: "D6FDB0AD-B1FE-FDF3-F6D0-6F325DE24EEC")!
+    // Read device identity from local preferences, never from published constants.
+    let expectedID = UUID(uuidString: UserDefaults(suiteName:"local.suncodexiot.stickc-bridge")?.string(forKey:"controllerPeripheralID") ?? "") ?? UUID(uuidString:"00000000-0000-0000-0000-000000000000")!
+    let controllerAddress = UserDefaults(suiteName:"local.suncodexiot.stickc-bridge")?.string(forKey:"controllerBluetoothAddress") ?? ""
+    var deviceBindingConfigured: Bool {
+        expectedID != UUID(uuidString:"00000000-0000-0000-0000-000000000000")! &&
+        controllerAddress != "00:00:00:00:00:00" &&
+        controllerAddress.range(of:"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$",options:.regularExpression) != nil
+    }
     let hold = NativeHold()
     var central: CBCentralManager!
     var peripheral: CBPeripheral?
@@ -35,6 +42,8 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     var enabledItem: NSMenuItem!
     var armed = false, terminating = false
     var openingHFP = false
+    var connectionGeneration: UInt64 = 0
+    var reconnectWork: DispatchWorkItem?
     var session: UInt32?
     var preparing = false, recording = false, finishing = false
     var deadline = Date.distantPast, lastPTT = Date.distantPast, lastStatus = Date.distantPast
@@ -111,9 +120,12 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         }
         catalogQueue.async { _ = self.catalog.scan() }
         // HFP service first, without opening SCO. Do not turn off Mac Bluetooth or erase bonds.
-        openHFPThenBLE()
+        central = CBCentralManager(delegate: self, queue: .main)
         showWindow()
         refreshMaintenance()
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.resumeBluetooth() }
+        }
         NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main) { [weak self] notification in
             guard let application=notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   application.processIdentifier==ProcessInfo.processInfo.processIdentifier else { return }
@@ -121,7 +133,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         }
         startTelemetry()
         if CommandLine.arguments.contains("--input-diagnostics") { startInputDiagnostics() }
-        log("SunCodexIot 0.9.6; input v3 tilt supported; hardware-originated controller actions only; observe=\(observe); long-A release never submits")
+        log("SunCodexIot 0.9.7; input v3 tilt supported; hardware-originated controller actions only; observe=\(observe); long-A release never submits")
         log("Application path=\(Bundle.main.bundlePath); \(LaunchAtLogin.summary); routine logs capped at 8MiB")
     }
     func startInputDiagnostics() {
@@ -148,23 +160,70 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         }
     }
     func openHFPThenBLE() {
-        guard !terminating,peripheral==nil,!openingHFP else { return }
+        guard deviceBindingConfigured else { label("Configure your controller binding first"); return }
+        guard !terminating,central?.state == .poweredOn,peripheral==nil,!openingHFP else { return }
+        reconnectWork?.cancel(); reconnectWork=nil
         openingHFP=true
+        let generation=connectionGeneration
         DispatchQueue.global().async {
-            let result = IOBluetoothDevice(addressString: "c8:85:41:67:53:6a")?.openConnection()
+            let result = IOBluetoothDevice(addressString: self.controllerAddress)?.openConnection()
             DispatchQueue.main.async {
                 self.openingHFP=false
                 guard !self.terminating,self.peripheral==nil else { return }
+                guard generation==self.connectionGeneration else {
+                    self.openHFPThenBLE(); return
+                }
+                guard self.central?.state == .poweredOn else { return }
                 self.log("HFP service open=\(result.map(String.init) ?? "device missing")")
                 guard result == kIOReturnSuccess else {
                     self.label("等待手柄开机")
-                    DispatchQueue.main.asyncAfter(deadline: .now()+5) { self.openHFPThenBLE() }
+                    self.retryConnection(after:5)
                     return
                 }
-                if self.central==nil { self.central = CBCentralManager(delegate: self, queue: .main) }
-                else { self.scan() }
+                self.scan()
             }
         }
+    }
+    func retryConnection(after delay: TimeInterval) {
+        reconnectWork?.cancel(); reconnectWork=nil
+        guard !terminating,central?.state == .poweredOn,peripheral==nil else { return }
+        let generation=connectionGeneration
+        let work=DispatchWorkItem { [weak self] in
+            guard let self=self,!self.terminating,generation==self.connectionGeneration else { return }
+            self.reconnectWork=nil;self.openHFPThenBLE()
+        }
+        reconnectWork=work
+        DispatchQueue.main.asyncAfter(deadline:.now()+delay,execute:work)
+    }
+    func invalidateBLE(_ reason: String, cancel: Bool) {
+        connectionGeneration &+= 1
+        reconnectWork?.cancel();reconnectWork=nil
+        abort(reason)
+        let old=peripheral
+        old?.delegate=nil;peripheral=nil
+        control=nil;status=nil;ptt=nil;input=nil
+        gate.reset();writes.reset();inputGate.reset()
+        inputFrame=nil;aPressTarget=nil;aPressHadDraft=nil;latestFrame=nil
+        lastInput = .distantPast;lastStatus = .distantPast;lastPTT = .distantPast;lastPing = .distantPast
+        notificationsReadyAt = .distantFuture;audioCode=0;lastAudioLog=255;lastGyroFlags=nil
+        lastIdentityPacket=nil;lastScreenWrite = .distantPast;titleLargeRejected=false
+        titleRetryAt = .distantPast;prepareTitle()
+        panel?.updateLinks(audio:nil,control:false)
+        if central?.state == .poweredOn {
+            central.stopScan()
+            if cancel,let old=old { central.cancelPeripheralConnection(old) }
+        }
+        log("BLE transport invalidated generation=\(connectionGeneration) reason=\(reason)")
+    }
+    func resumeBluetooth() {
+        guard !terminating,central?.state == .poweredOn else { return }
+        if let device=peripheral {
+            // A wake event is not a valid heartbeat. Do not retain pre-sleep handles.
+            if device.state != .connected || Date().timeIntervalSince(lastStatus)>3 {
+                invalidateBLE("Mac恢复后连接已失效",cancel:true)
+                label("重连中");openHFPThenBLE()
+            }
+        } else { openHFPThenBLE() }
     }
     func log(_ message: String) {
         routineLog.append(message)
@@ -322,7 +381,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     func refreshMaintenance() {
         loginItem?.state=LaunchAtLogin.enabled ? .on:(LaunchAtLogin.pending ? .mixed:.off)
         panel?.updateMaintenance(enabled: LaunchAtLogin.enabled, pending: LaunchAtLogin.pending,
-            version: "0.9.6", logStatus: routineLog.status)
+            version: "0.9.7", logStatus: routineLog.status)
     }
     @objc func toggleLoginItem() {
         do {
@@ -360,37 +419,49 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         armed = true; enabledItem.state = .on; gate.reset(); inputGate.reset(); aPressTarget=nil; label("等待松开 A")
     }
     func centralManagerDidUpdateState(_ manager: CBCentralManager) {
-        if manager.state == .poweredOn { scan() }
-        else { abort("蓝牙不可用"); label("蓝牙未就绪") }
+        guard manager === central,!terminating else { return }
+        log("BLE manager state=\(manager.state.rawValue)")
+        if manager.state == .poweredOn { openHFPThenBLE() }
+        else {
+            invalidateBLE("蓝牙管理器状态\(manager.state.rawValue)",cancel:false)
+            label(manager.state == .unauthorized ? "等待蓝牙授权" : "蓝牙未就绪")
+        }
     }
     func scan() {
-        guard !terminating, central.state == .poweredOn else { return }
+        guard !terminating, central?.state == .poweredOn,peripheral==nil else { return }
         if let device = central.retrievePeripherals(withIdentifiers: [expectedID]).first { connect(device) }
         else { central.scanForPeripherals(withServices: [serviceID]) }
     }
     func connect(_ device: CBPeripheral) {
-        guard peripheral == nil else { return }
+        guard !terminating,central?.state == .poweredOn,peripheral == nil else { return }
+        reconnectWork?.cancel();reconnectWork=nil
         peripheral = device; device.delegate = self; central.stopScan(); central.connect(device)
         label("连接中")
     }
     func centralManager(_ manager: CBCentralManager, didDiscover device: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard device.identifier == expectedID else { return }; connect(device)
+        guard manager === central,device.identifier == expectedID else { return }; connect(device)
     }
-    func centralManager(_ manager: CBCentralManager, didConnect device: CBPeripheral) { device.discoverServices([serviceID]) }
-    func centralManager(_ manager: CBCentralManager, didFailToConnect device: CBPeripheral, error: Error?) { disconnected(error) }
-    func centralManager(_ manager: CBCentralManager, didDisconnectPeripheral device: CBPeripheral, error: Error?) { disconnected(error) }
+    func centralManager(_ manager: CBCentralManager, didConnect device: CBPeripheral) {
+        guard manager === central,device === peripheral,!terminating,manager.state == .poweredOn else { return }
+        device.discoverServices([serviceID])
+    }
+    func centralManager(_ manager: CBCentralManager, didFailToConnect device: CBPeripheral, error: Error?) {
+        guard manager === central,device === peripheral,device.state == .disconnected,!terminating else { return }
+        disconnected(error)
+    }
+    func centralManager(_ manager: CBCentralManager, didDisconnectPeripheral device: CBPeripheral, error: Error?) {
+        guard manager === central,device === peripheral,device.state == .disconnected,!terminating else { return }
+        disconnected(error)
+    }
     func disconnected(_ error: Error?) {
-        abort("BLE断开"); log("BLE disconnected \(String(describing: error))")
-        panel?.updateLinks(audio: nil, control: false)
-        peripheral = nil; control = nil; status = nil; ptt = nil; input=nil; gate.reset(); writes.reset()
-        lastIdentityPacket=nil;lastScreenWrite = .distantPast;titleLargeRejected=false;prepareTitle()
-        inputGate.reset(); inputFrame=nil; aPressTarget=nil
-        latestFrame = nil; notificationsReadyAt = .distantFuture; label("重连中")
+        log("BLE disconnected \(String(describing: error))")
+        invalidateBLE("BLE断开",cancel:false);label("重连中")
         // A sleeping controller loses BOTH links; restore Classic before BLE,
         // reusing the existing central rather than allocating duplicate clients.
-        DispatchQueue.main.asyncAfter(deadline: .now()+2) { self.openHFPThenBLE() }
+        retryConnection(after:2)
     }
     func peripheral(_ device: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        guard device === peripheral,!terminating,central?.state == .poweredOn else { return }
         abort("服务变更"); gate.reset(); control = nil; status = nil; ptt = nil; input=nil
         inputGate.reset(); inputFrame=nil; aPressTarget=nil
         writes.reset(); latestFrame = nil; notificationsReadyAt = .distantFuture
@@ -398,10 +469,12 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         device.discoverServices([serviceID])
     }
     func peripheral(_ device: CBPeripheral, didDiscoverServices error: Error?) {
+        guard device === peripheral,!terminating,central?.state == .poweredOn else { return }
         guard error == nil, let svc = device.services?.first(where: {$0.uuid == serviceID}) else { label("找不到服务"); return }
         device.discoverCharacteristics([statusID, controlID, pttID, inputID], for: svc)
     }
     func peripheral(_ device: CBPeripheral, didDiscoverCharacteristicsFor svc: CBService, error: Error?) {
+        guard device === peripheral,!terminating,central?.state == .poweredOn else { return }
         guard error == nil else { label("发现特征失败"); return }
         log("Discovered characteristics: \(svc.characteristics?.map { $0.uuid.uuidString }.joined(separator: ",") ?? "none")")
         control = svc.characteristics?.first(where: {$0.uuid == controlID})
@@ -414,6 +487,8 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         device.setNotifyValue(true, for: input)
     }
     func peripheral(_ device: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard device === peripheral,!terminating,central?.state == .poweredOn,
+              characteristic === status || characteristic === ptt || characteristic === input else { return }
         if let error = error { log("Subscribe failed \(error)"); label("BLE加密失败"); return }
         if status?.isNotifying == true && ptt?.isNotifying == true && input?.isNotifying == true && notificationsReadyAt == .distantFuture {
             log("Encrypted status + PTT + controller notifications enabled")
@@ -425,14 +500,15 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         writes.offer(ControlWrite(opcode: byte, session: session)); pumpWrites()
     }
     func pumpWrites() {
-        guard let p = peripheral, p.state == .connected, let c = control else { return }
+        guard central?.state == .poweredOn,let p = peripheral, p.state == .connected, let c = control else { return }
         guard let command = writes.take() else { return }
         writeStarted = Date()
         leaseClock.submitted(command, at: ProcessInfo.processInfo.systemUptime)
         p.writeValue(command.data, for: c, type: .withResponse)
     }
     func peripheral(_ device: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard device == peripheral, characteristic == control, let command = writes.complete() else { return }
+        guard device === peripheral,characteristic === control,!terminating,central?.state == .poweredOn,
+              let command = writes.complete() else { return }
         let latency = Date().timeIntervalSince(writeStarted)
         maxControlLatency = max(maxControlLatency, latency)
         if let error = error {
@@ -468,6 +544,8 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         titleTick()
     }
     func peripheral(_ device: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard device === peripheral,!terminating,central?.state == .poweredOn,
+              characteristic === status || characteristic === ptt || characteristic === input else { return }
         guard error == nil, let data = characteristic.value else { return }
         if characteristic.uuid == inputID { controllerUpdate(data); return }
         if characteristic.uuid == statusID {
@@ -555,8 +633,8 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         let now = Date()
         if now.timeIntervalSince(lastPing) >= 5, session == nil, !finishing, status?.isNotifying == true { send(1); lastPing = now }
         if writes.active != nil && now.timeIntervalSince(writeStarted) > 3 {
-            abort("BLE控制回执超时")
-            if let p = peripheral { central?.cancelPeripheralConnection(p) }
+            invalidateBLE("BLE控制回执超时",cancel:true);label("重连中")
+            retryConnection(after:2)
             return
         }
         if let id = session {
@@ -584,7 +662,8 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
                 if audioStoppedSince == nil { audioStoppedSince = now }
                 if now.timeIntervalSince(audioStoppedSince!) >= 0.3 {
                     restoreInput(); session = nil; finishing = false; releaseAt = nil; audioStoppedSince = nil
-                    label(armed ? "就绪" : "未启用")
+                    label(central?.state != .poweredOn ? "蓝牙未就绪" :
+                        (peripheral?.state != .connected || status?.isNotifying != true ? "重连中" : (armed ? "就绪" : "未启用")))
                     log("Native input stopped; prior input restored; text stays in composer; no auto-submit")
                     log("Session control summary: leaseAcks=\(leaseAcks) maxResponse=\(String(format: "%.3f", maxControlLatency))s maxPTTGap=\(String(format: "%.3f", maxPTTGap))s")
                 }
@@ -597,12 +676,15 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     }
     @objc func quitBridge() {
         guard !terminating else { return }; terminating = true; armed = false
+        reconnectWork?.cancel();reconnectWork=nil
         quotaReader.stop();desktopObserver.stop()
         if let id = session { send(0x11, session: id) }
         send(3); hold.release()
         if !AudioRoute.codexIsCapturing() { restoreInput() }
-        central?.stopScan()
-        if let p = peripheral { central?.cancelPeripheralConnection(p) }
+        if central?.state == .poweredOn {
+            central.stopScan()
+            if let p = peripheral { central.cancelPeripheralConnection(p) }
+        }
         log("Exiting: source muted, key up; no submit on exit")
         let flushed=DispatchGroup();flushed.enter()
         stopInputDiagnostics { flushed.leave() }
@@ -648,24 +730,27 @@ extension Bridge {
                 aPressTarget=nil;label("聚焦消息框再点A");log("Physical send refused: missing press target or native capture active");return
             }
             let draftAtPress=aPressHadDraft
+            let generation=connectionGeneration
             aPressTarget=nil
             aActionPending=true
             NativeSend.perform(expected:target,draftAtPress:draftAtPress,allowed: { [weak self] in
                 guard let self=self else { return false }
-                return self.armed && !self.terminating && self.session==nil && !self.finishing &&
+                return generation==self.connectionGeneration && self.armed && !self.terminating && self.session==nil && !self.finishing &&
                     !self.switchingChat && self.peripheral?.state == .connected && !AudioRoute.codexIsCapturing()
             }) { [weak self] result in
                 guard let self=self else { return }
                 self.aActionPending=false
+                guard generation==self.connectionGeneration else { return }
                 self.label(result);self.log("Physical A action result: \(result)")
             }
         case 2:
             switchingChat=true;inputFrame=nil;aPressTarget=nil
+            let generation=connectionGeneration
             catalogQueue.async {
                 let next=self.catalog.next()
                 DispatchQueue.main.async {
                     defer { self.switchingChat=false }
-                    guard self.armed, self.session==nil, !self.finishing, !self.terminating else { return }
+                    guard generation==self.connectionGeneration,self.armed, self.session==nil, !self.finishing, !self.terminating else { return }
                     guard let next=next, let url=URL(string:"codex://threads/\(next.id.uuidString.lowercased())") else {
                         self.label("没有最近完成会话");self.log("Physical B: no eligible completed desktop chat");return
                     }
@@ -734,7 +819,7 @@ if CommandLine.arguments.contains("--check-telemetry") {
     observer.stop();quota.stop();RunLoop.current.run(until:Date().addingTimeInterval(1.5));exit(0)
 }
 if CommandLine.arguments.contains("--help") {
-    print("SunCodexIot 0.9.6: input v1/v3; joystick/click/tilt; physical A short accepts prediction into empty focused composer or submits an existing draft; A hold dictates without auto-submit; B short opens completed local chats. --observe never posts input or opens chats. --check-completions lists lifecycle metadata only. Startup DISARMED; macOS14.2+; Hold shortcut=Control+Option+Shift+D. Login startup uses SMAppService; routine logs capped at 8MiB. --login-status is read-only.")
+    print("SunCodexIot 0.9.7: input v1/v3; joystick/click/tilt; physical A short accepts prediction into empty focused composer or submits an existing draft; A hold dictates without auto-submit; B short opens completed local chats. --observe never posts input or opens chats. --check-completions lists lifecycle metadata only. Startup DISARMED; macOS14.2+; Hold shortcut=Control+Option+Shift+D. Login startup uses SMAppService; routine logs capped at 8MiB. --login-status is read-only.")
     exit(0)
 }
 if CommandLine.arguments.contains("--login-status") {

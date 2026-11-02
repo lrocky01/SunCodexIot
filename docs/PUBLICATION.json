@@ -1,7 +1,7 @@
 {
-  "publication": "source-preview-2026-10-30",
+  "publication": "source-update-2026-11-02",
   "firmware_source_version": "0.10.1-dev1",
-  "mac_source_version": "0.9.6/build22",
+  "mac_source_version": "0.9.7/build23",
   "license": "PolyForm-Noncommercial-1.0.0; third-party exceptions in THIRD-PARTY-NOTICES.md",
   "public_changes": [
     "public documentation and licensing",
@@ -9,12 +9,15 @@
     "Noto Sans CJK SC OFL bitmap glyph subset",
     "explicit font-source argument",
     "M5Unified battery approximation attribution",
-    "obsolete private-era packager omitted"
+    "obsolete private-era packager omitted",
+    "Mac automatic reconnect recovery and production-method adapter tests",
+    "local preference device identity; no developer binding constants in current tree"
   ],
   "binary_packages_in_repository": false,
   "physical_validation_pending": [
     "public Noto glyphs on device",
     "deep standby and wake/reconnect",
     "one-hour idle poweroff and sleep current"
-  ]
+  ],
+  "reconnect_validation": "same native app process recovered after control timeout; user reported normal operation; intermittent BLE latency remains"
 }
