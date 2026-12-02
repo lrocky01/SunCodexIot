@@ -14,3 +14,9 @@
 - Scope: Mac0.9.7/build23 connection cleanup, HFP-first recovery, stale callback/retry isolation and original safety thresholds. Firmware, fonts, license and running installed application are unchanged.
 - Privacy: Current tree removes previously missed developer device binding constants, including diagnostic tools; public history is not rewritten. No private incident logs, process identifiers or conversation metadata copied.
 - Validation: Public Mac core/reconnect regression tests, invalid/unconfigured binding checks, optimized Mac build/signature and both optional diagnostic-tool builds passed. Privacy and local link review passed; push main and mac-v0.9.7 together and verify the remote refs.
+
+## Mac 0.9.12 · 2026-12-02
+
+- 内容涵盖 HFP 优先准备、BLE 已连接时独立恢复 HFP，以及超长聊天和历史已完成聊天的状态读取。公开版继续从本机偏好获取蓝牙设备信息。
+- 独立构建、签名验证、Mac 控制与重连回归、日志轮转测试通过。待机唤醒后的独立 HFP 重连仍待实物复测。
+- 源码版本标签为 `mac-v0.9.12`。

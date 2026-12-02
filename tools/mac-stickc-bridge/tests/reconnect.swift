@@ -3,7 +3,7 @@ import Foundation
 // Transport adapters only. The tested methods are extracted from main.swift.
 enum RadioState: Int { case unknown, resetting, unsupported, unauthorized, poweredOff, poweredOn }
 enum DeviceState { case disconnected, connecting, connected }
-final class CBCharacteristic {}
+final class CBCharacteristic { var isNotifying = true }
 final class CBPeripheral {
     let identifier: UUID
     var state = DeviceState.disconnected
@@ -22,22 +22,23 @@ final class CBCentralManager {
     func connect(_ device: CBPeripheral) { precondition(state == .poweredOn);connects += 1;device.state = .connecting }
     func cancelPeripheralConnection(_ device: CBPeripheral) { precondition(state == .poweredOn);cancels += 1;device.state = .disconnected }
 }
-let kIOReturnSuccess: Int32 = 0
-final class IOBluetoothDevice {
-    static let lock=NSLock()
-    static var count=0
-    static var blocked: DispatchSemaphore?
-    static var result: Int32=0
-    init?(addressString: String) {}
-    func openConnection() -> Int32 {
-        Self.lock.lock();Self.count += 1
-        let block=Self.blocked,value=Self.result;Self.blocked=nil;Self.lock.unlock()
-        if let block=block { precondition(block.wait(timeout:.now()+3) == .success) }
-        return value
+// Callbacks are delivered explicitly to exercise fallback, reset and late completion.
+final class HFPWarmup {
+    static var instances = [HFPWarmup]()
+    static var automatic = true
+    var stopped = false
+    var completion: ((Bool, String) -> Void)?
+    var serviceCompletion: ((Bool) -> Void)?
+    init(address: String) { Self.instances.append(self) }
+    func start(_ callback: @escaping (Bool, String) -> Void) {
+        completion = callback
+        if Self.automatic { DispatchQueue.main.async { callback(true, "rendering") } }
     }
-    static var calls: Int { lock.lock();defer {lock.unlock()};return count }
-    static func reset(result: Int32=0, blocked: DispatchSemaphore?=nil) {
-        lock.lock();defer {lock.unlock()};count=0;Self.result=result;Self.blocked=blocked
+    func stop() { stopped = true }
+    func reconnectService(_ callback: @escaping (Bool) -> Void) { serviceCompletion = callback }
+    static func reset(automatic: Bool = true) {
+        instances = []
+        Self.automatic = automatic
     }
 }
 struct FakeGate { var resets=0;mutating func reset() {resets += 1} }
@@ -55,7 +56,13 @@ final class Bridge {
     var peripheral: CBPeripheral?
     var control: CBCharacteristic?=CBCharacteristic(),status: CBCharacteristic?=CBCharacteristic()
     var ptt: CBCharacteristic?=CBCharacteristic(),input: CBCharacteristic?=CBCharacteristic()
-    var terminating=false,openingHFP=false,armed=true,finishing=true
+    var terminating=false,armed=true,finishing=true
+    var hfpWarmup: HFPWarmup?, bleAllowed=false
+    var hfpRecovery: HFPWarmup?
+    var nextHFPRecovery = Date.distantPast
+    var lastHFPService: UInt8?
+    var session: UInt32?
+    var audioSetupLimit: TimeInterval = 9, controlSetupLimit: TimeInterval = 18
     var connectionGeneration: UInt64=0
     var reconnectWork: DispatchWorkItem?
     var gate=FakeGate(),inputGate=FakeGate(),writes=FakeWrites()
@@ -83,7 +90,7 @@ func device(_ b: Bridge) -> CBPeripheral {
 }
 
 do {
-    IOBluetoothDevice.reset()
+    HFPWarmup.reset()
     let b=Bridge()
     let p=device(b),manager=b.central!
     manager.state = .resetting;b.centralManagerDidUpdateState(manager)
@@ -93,12 +100,12 @@ do {
     precondition(b.lastStatus == .distantPast && b.lastInput == .distantPast && b.notificationsReadyAt == .distantFuture)
     precondition(b.panel?.control==false && b.panel?.audio==nil && b.lastIdentityPacket==nil)
     precondition(b.aborts.count==1 && b.armed && b.finishing,"clear transport without bypassing audio-finish or user enable state")
-    precondition(manager.cancels==0 && manager.stops==0 && IOBluetoothDevice.calls==0,"no radio APIs while manager unavailable")
+    precondition(manager.cancels==0 && manager.stops==0 && HFPWarmup.instances.count==0,"no radio APIs while manager unavailable")
     manager.state = .poweredOn;b.centralManagerDidUpdateState(manager)
     wait("reconnect after resetting") {manager.connects==1}
-    precondition(IOBluetoothDevice.calls==1 && b.peripheral === p)
+    precondition(HFPWarmup.instances.count==1 && b.peripheral === p)
     b.centralManagerDidUpdateState(manager);pump()
-    precondition(manager.connects==1 && IOBluetoothDevice.calls==1,"duplicate poweredOn does not duplicate connections")
+    precondition(manager.connects==1 && HFPWarmup.instances.count==1,"duplicate poweredOn does not duplicate connections")
     p.state = .connected;b.centralManager(manager,didConnect:p)
     precondition(p.serviceQueries==1)
     let other=CBPeripheral(b.expectedID);other.state = .disconnected
@@ -111,34 +118,43 @@ do {
     print("PASS: resetting clears handles, write/input state and stale UI; poweredOn reconnects HFP first; stale callbacks isolated")
 }
 do {
-    IOBluetoothDevice.reset()
+    HFPWarmup.reset()
     let b=Bridge();_ = device(b)
     for state: RadioState in [.poweredOff,.unauthorized,.unsupported,.unknown] {
         b.central.state=state;b.centralManagerDidUpdateState(b.central)
         precondition(b.peripheral==nil && b.reconnectWork==nil)
     }
-    precondition(IOBluetoothDevice.calls==0)
+    precondition(HFPWarmup.instances.count==0)
     b.central.state = .poweredOn;b.retryConnection(after:0.01)
     b.central.state = .poweredOff;b.centralManagerDidUpdateState(b.central);pump(0.04)
-    precondition(IOBluetoothDevice.calls==0 && b.reconnectWork==nil,"pending retry invalidated on radio loss")
+    precondition(HFPWarmup.instances.count==0 && b.reconnectWork==nil,"pending retry invalidated on radio loss")
     b.terminating=true
     print("PASS: poweredOff/unauthorized/unsupported/unknown clear state without polling or granting permissions; stale retries canceled")
 }
 do {
-    let blocked=DispatchSemaphore(value:0);IOBluetoothDevice.reset(blocked:blocked)
-    let b=Bridge(),p=CBPeripheral(UUID(uuidString:"11111111-2222-4333-8444-555555555555")!)
-    b.central.devices=[p];b.openHFPThenBLE()
-    wait("HFP open started") {IOBluetoothDevice.calls==1}
-    b.central.state = .resetting;b.centralManagerDidUpdateState(b.central)
-    b.central.state = .poweredOn;b.centralManagerDidUpdateState(b.central)
-    precondition(b.central.connects==0 && IOBluetoothDevice.calls==1)
-    blocked.signal();wait("fresh HFP open after old completion") {b.central.connects==1}
-    precondition(IOBluetoothDevice.calls==2,"old-generation HFP success is not reused")
+    HFPWarmup.reset(automatic: false)
+    let b=Bridge(), manager=b.central!
+    let p=CBPeripheral(b.expectedID)
+    manager.devices=[p]; b.openHFPThenBLE()
+    let stale = HFPWarmup.instances[0]
+    b.centralManager(manager,didDiscover:p,advertisementData:[:],rssi:0)
+    precondition(manager.connects==0,"late discovery must not bypass HFP")
+    manager.state = .resetting; b.centralManagerDidUpdateState(manager)
+    manager.state = .poweredOn; b.centralManagerDidUpdateState(manager)
+    precondition(stale.stopped && manager.connects==0 && HFPWarmup.instances.count==2)
+    stale.completion?(true, "late audio callback")
+    precondition(manager.connects==0,"stale readiness must not start BLE")
+    let active=HFPWarmup.instances[1]
+    active.completion?(true, "rendering")
+    precondition(manager.connects==1 && !active.stopped)
+    b.stopHFPWarmup("encrypted controls ready")
+    precondition(active.stopped && b.hfpWarmup==nil && manager.connects==1)
     b.terminating=true
-    print("PASS: delayed HFP completion cannot authorize BLE for a newer transport generation; one HFP call in flight")
+    print("PASS: target output gates BLE; only current generation can connect; encrypted readiness releases audio")
+
 }
 do {
-    IOBluetoothDevice.reset()
+    HFPWarmup.reset()
     let b=Bridge();_ = device(b);b.lastStatus = .distantPast
     b.resumeBluetooth();wait("wake recovery") {b.central.connects==1}
     precondition(b.central.cancels==1 && b.aborts.count==1)
@@ -150,24 +166,90 @@ do {
     print("PASS: Mac wake recovers stale handles, preserves fresh links and cannot reconnect during shutdown")
 }
 do {
-    IOBluetoothDevice.reset(result:1)
-    let b=Bridge();b.openHFPThenBLE();wait("failed HFP schedules retry") {b.reconnectWork != nil}
-    precondition(b.central.connects==0 && b.central.scans==0,"no BLE until HFP succeeds")
-    b.central.state = .poweredOff;b.centralManagerDidUpdateState(b.central)
-    precondition(b.reconnectWork==nil);b.terminating=true
-    print("PASS: HFP failure retains existing retry cadence; no BLE-first fallback or overlapping connects")
+    HFPWarmup.reset(automatic: false)
+    let b=Bridge()
+    b.audioSetupLimit=0.03
+    b.openHFPThenBLE(); b.resumeBluetooth()
+    precondition(HFPWarmup.instances.count==1 && b.central.scans==0)
+    let attempt=HFPWarmup.instances[0]
+    wait("voice setup fallback") {b.central.scans==1}
+    precondition(attempt.stopped && b.bleAllowed)
+    attempt.completion?(true,"late audio"); b.resumeBluetooth()
+    precondition(b.central.scans==1 && HFPWarmup.instances.count==1)
+    b.centralManager(b.central,didDiscover:CBPeripheral(b.expectedID),advertisementData:[:],rssi:0)
+    precondition(b.central.connects==1,"joystick available after audio timeout")
+    print("PASS: bounded audio setup, single BLE fallback, no late warmup on a healthy BLE link")
+}
+do {
+    HFPWarmup.reset(automatic: false)
+    let b=Bridge()
+    b.openHFPThenBLE()
+    let attempt=HFPWarmup.instances[0]
+    attempt.completion?(false,"cannot open target")
+    precondition(b.central.scans==1 && attempt.stopped,"explicit failure allows immediate BLE")
+    b.invalidateBLE("test radio recovery",cancel:false)
+    b.controlSetupLimit=0.02
+    b.openHFPThenBLE()
+    let next=HFPWarmup.instances[1]
+    next.completion?(true,"target rendering")
+    wait("release audio when BLE never subscribes") {next.stopped}
+    precondition(b.bleAllowed && b.hfpWarmup==nil && b.central.scans==2)
+    print("PASS: explicit failure preserves BLE; slow BLE cannot hold audio indefinitely")
 }
 
 do {
-    IOBluetoothDevice.reset()
-    let b=Bridge()
-    for value in ["","not-an-address","00:00:00:00:00:00"] {
-        b.controllerAddress=value;b.openHFPThenBLE();pump()
+    HFPWarmup.reset()
+    let b = Bridge(), now = Date()
+    let p = device(b)
+    b.finishing = false
+    b.updateHFPService(0, controlReady: false, now: now)
+    b.notificationsReadyAt = .distantFuture
+    b.updateHFPService(0, controlReady: true, now: now)
+    precondition(HFPWarmup.instances.isEmpty, "wait for encrypted notifications")
+    b.notificationsReadyAt = now
+    b.session = 1
+    b.updateHFPService(0, controlReady: true, now: now)
+    precondition(HFPWarmup.instances.isEmpty, "do not interfere with native dictation")
+    b.session = nil
+    b.updateHFPService(0, controlReady: true, now: now)
+    let first = HFPWarmup.instances[0]
+    precondition(first.serviceCompletion != nil && first.completion == nil, "request Classic only, without opening SCO")
+    b.updateHFPService(0, controlReady: true, now: now.addingTimeInterval(20))
+    precondition(HFPWarmup.instances.count == 1, "single flight")
+    first.serviceCompletion?(false)
+    b.updateHFPService(0, controlReady: true, now: now.addingTimeInterval(5))
+    precondition(HFPWarmup.instances.count == 1, "transient failures are rate limited")
+    b.updateHFPService(0, controlReady: true, now: now.addingTimeInterval(15))
+    let second = HFPWarmup.instances[1]
+    second.serviceCompletion?(true)
+    b.updateHFPService(3, controlReady: true, now: now.addingTimeInterval(16))
+    b.updateHFPService(3, controlReady: true, now: now.addingTimeInterval(30))
+    precondition(HFPWarmup.instances.count == 2 && b.lastHFPService == 3, "idle SCO must not trigger reconnect")
+    precondition(b.peripheral === p && b.central.cancels == 0 && b.central.connects == 0)
+    b.updateHFPService(0, controlReady: true, now: now.addingTimeInterval(31))
+    let latest = HFPWarmup.instances[2]
+    b.invalidateBLE("test disconnect", cancel: false)
+    latest.serviceCompletion?(false)
+    precondition(latest.stopped && b.hfpRecovery == nil && b.lastHFPService == nil)
+    print("PASS: BLE-only wake retries HFP independently; no SCO, no BLE reset and no stale recovery")
+}
+
+do {
+    HFPWarmup.reset()
+    let b = Bridge()
+    for invalid in ["", "not-an-address", "00:00:00:00:00:00"] {
+        b.controllerAddress = invalid
+        b.openHFPThenBLE()
     }
-    b.controllerAddress="02:00:00:00:00:01"
-    b.expectedID=UUID(uuidString:"00000000-0000-0000-0000-000000000000")!
-    b.openHFPThenBLE();pump()
-    precondition(IOBluetoothDevice.calls==0 && b.central.connects==0 && b.central.scans==0)
-    precondition(b.presentation=="Configure your controller binding first")
-    print("PASS: unconfigured public builds never open a developer device or start a connection")
+    b.controllerAddress = "02:00:00:00:00:01"
+    let original = device(b)
+    b.expectedID = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
+    b.finishing = false
+    b.updateHFPService(0, controlReady: true, now: Date())
+    precondition(b.peripheral === original && HFPWarmup.instances.isEmpty)
+    b.peripheral = nil
+    b.openHFPThenBLE()
+    precondition(HFPWarmup.instances.isEmpty && b.central.connects == 0 && b.central.scans == 0)
+    precondition(b.presentation == "Configure your controller binding first")
+    print("PASS: unconfigured public builds cannot open HFP or BLE")
 }

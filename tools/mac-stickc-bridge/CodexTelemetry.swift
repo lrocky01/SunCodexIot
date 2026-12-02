@@ -79,8 +79,8 @@ final class CodexQuotaReader {
     }
 }
 
-// Private desktop IPC adapter, validated on 26.1016.61520. Background-only I/O;
-// one target, one owner, strict revision chain, no follower mutation methods.
+// Background-only desktop status with one target and a strict IPC revision chain.
+// If the desktop does not listen on the old socket, verify the rollout writer directly.
 final class DesktopIPCObserver {
     var onState: ((UUID,CodexRunState) -> Void)?
     var onEvidence: ((String) -> Void)?
@@ -92,7 +92,10 @@ final class DesktopIPCObserver {
     private var subscribed:UUID?, projection=DesktopProjection()
     private var socketReader=DesktopSocketReader()
     private let lifecycle=LifecycleReader()
+    // New desktop rollouts can serialize a single tool result larger than 256 KiB.
+    private let localLifecycle=LifecycleReader(recordLimit: LifecycleReader.tailLimit)
     private var safety=LifecycleSafety(), resync=IPCResyncGate()
+    private var localTarget: UUID?, localSafety = LifecycleSafety()
     private var peerPID:Int32=0
     private var ownerChecked=Date.distantPast, lastPublish=Date.distantPast
     private var lastEvidence=""
@@ -173,9 +176,36 @@ final class DesktopIPCObserver {
             if state != .unknown { source="lifecycle" }
         }
         lastPublish=now
+        report(id,state:state,source:source,turn:turn)
+    }
+    private func report(_ id: UUID, state: CodexRunState, source: String, turn: String) {
+        guard selection().0==id,!selection().1 else { return }
         let evidence="Screen runtime source=\(source) state=\(state.rawValue) target=\(id.uuidString.lowercased()) turn=\(turn)"
         if evidence != lastEvidence { onEvidence?(evidence);lastEvidence=evidence }
         onState?(id,state)
+    }
+    private func publishLocal(_ id: UUID) {
+        if localTarget != id {
+            localTarget = id
+            localSafety = LifecycleSafety()
+        }
+        let tail = localLifecycle.poll(id)
+        let writer = localLifecycle.writerWitness()
+        let indexed = writer != nil && tail?.missingBaseline == true ? localLifecycle.indexedBaseline(id) : nil
+        let candidate = indexed ?? tail
+        let now = Date()
+        localSafety.observe(writer, now: now)
+        var state = candidate.map {
+            localSafety.resolve($0, modifiedAt: localLifecycle.modifiedAt, now: now, ownerFresh: writer != nil)
+        } ?? .unknown
+        var source = indexed == nil ? "desktop-rollout" : "desktop-turn-index"
+        if state == .unknown, let candidate,
+           localLifecycle.confirmsHistoricalCompletion(id, candidate: candidate, writer: writer, now: now) {
+            state = .idle
+            source = "desktop-verified-completion"
+        }
+        report(id, state: state, source: state == .unknown ? "unknown" : source,
+               turn: candidate?.turn?.uuidString.lowercased() ?? "none")
     }
     private func request(_ method:String,params:[String:Any],version:Int,id:UUID) throws -> [String:Any] {
         guard ["initialize","thread-owner-discovery"].contains(method) else { throw IPCFrameError.invalidJSON }
@@ -188,10 +218,14 @@ final class DesktopIPCObserver {
         }
         throw IPCFrameError.invalidLength
     }
-    private func connect() throws {
+    private func connect() throws -> Bool {
         let path=FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/ipc/ipc.sock").path
         var info=stat()
-        guard lstat(path,&info)==0,info.st_uid==getuid(),info.st_mode & S_IFMT == S_IFSOCK else { throw IPCFrameError.invalidLength }
+        guard lstat(path,&info)==0 else {
+            if errno == ENOENT { return false }
+            throw IPCFrameError.invalidLength
+        }
+        guard info.st_uid==getuid(),info.st_mode & S_IFMT == S_IFSOCK else { throw IPCFrameError.invalidLength }
         fd=socket(AF_UNIX,SOCK_STREAM,0);guard fd>=0 else { throw IPCFrameError.invalidLength }
         var timeout=timeval(tv_sec:1,tv_usec:0),one:Int32=1
         setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,&timeout,socklen_t(MemoryLayout<timeval>.size))
@@ -202,10 +236,16 @@ final class DesktopIPCObserver {
         guard pathBytes.count<=MemoryLayout.size(ofValue:address.sun_path) else { throw IPCFrameError.invalidLength }
         withUnsafeMutableBytes(of:&address.sun_path) { raw in raw.copyBytes(from:pathBytes) }
         let result=withUnsafePointer(to:&address) { p in p.withMemoryRebound(to:sockaddr.self,capacity:1) { Darwin.connect(fd,$0,socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        guard result==0 else { throw IPCFrameError.invalidLength }
+        guard result==0 else {
+            let failure = errno
+            close(fd); fd = -1
+            if failure == ENOENT || failure == ECONNREFUSED { return false }
+            throw IPCFrameError.invalidLength
+        }
         var pid:Int32=0,length=socklen_t(MemoryLayout<Int32>.size)
         guard getsockopt(fd,SOL_LOCAL,LOCAL_PEERPID,&pid,&length)==0,pid>0 else { throw IPCFrameError.invalidLength }
         peerPID=pid
+        return true
     }
     private func cleanup() {
         if fd>=0 {
@@ -214,12 +254,24 @@ final class DesktopIPCObserver {
         }
         fd = -1;subscribed=nil;owner=nil;ownerChecked = .distantPast;peerPID=0
         client="initializing-client";projection.reset();resync.reset();lifecycle.reset();socketReader=DesktopSocketReader()
+        localTarget=nil;localSafety=LifecycleSafety();localLifecycle.reset()
     }
     private func run() {
         while !selection().1 {
-            guard let id=selection().0 else { Thread.sleep(forTimeInterval:0.3);continue }
+            guard let id=selection().0 else {
+                if localTarget != nil { cleanup() }
+                Thread.sleep(forTimeInterval:0.3)
+                continue
+            }
             do {
-                try connect()
+                guard try connect() else {
+                    publishLocal(id)
+                    Thread.sleep(forTimeInterval:1)
+                    continue
+                }
+                if localTarget != nil {
+                    localTarget=nil;localSafety=LifecycleSafety();localLifecycle.reset()
+                }
                 let initRow=try request("initialize",params:["clientType":"stickc-status-observer"],version:0,id:id)
                 guard initRow["resultType"] as? String == "success",let result=initRow["result"] as? [String:Any],let assigned=result["clientId"] as? String else { throw IPCFrameError.invalidJSON }
                 client=assigned

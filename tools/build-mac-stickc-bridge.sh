@@ -14,7 +14,7 @@ cp "$root/tools/mac-stickc-bridge/Resources/AppIcon.icns" "$out/Contents/Resourc
 xcrun swiftc -O -warnings-as-errors -target "$(uname -m)-apple-macosx14.2" -framework AppKit -framework CoreBluetooth -framework CoreAudio -framework ApplicationServices -framework IOBluetooth -framework ServiceManagement \
  "$root/tools/mac-stickc-bridge/RotatingLog.swift" "$root/tools/mac-stickc-bridge/LaunchAtLogin.swift" \
  "$root/tools/mac-input-trace/TraceBuffer.swift" "$root/tools/mac-stickc-bridge/InputDiagnostics.swift" \
- "$root/tools/mac-stickc-bridge/PTTCore.swift" "$root/tools/mac-stickc-bridge/AudioRoute.swift" \
+ "$root/tools/mac-stickc-bridge/PTTCore.swift" "$root/tools/mac-stickc-bridge/AudioRoute.swift" "$root/tools/mac-stickc-bridge/HFPWarmup.swift" \
  "$root/tools/mac-stickc-bridge/BrandArt.swift" "$root/tools/mac-stickc-bridge/ControlPanel.swift" \
  "$root/tools/mac-stickc-bridge/NativeHold.swift" "$root/tools/mac-stickc-bridge/main.swift" \
  "$root/tools/mac-stickc-bridge/ControllerCore.swift" "$root/tools/mac-stickc-bridge/CompletionCatalog.swift" \

@@ -11,9 +11,9 @@ import re
 import sys
 root, out = map(Path, sys.argv[1:])
 source = (root / 'tools/mac-stickc-bridge/main.swift').read_text()
-names = 'openHFPThenBLE|retryConnection|invalidateBLE|resumeBluetooth|centralManagerDidUpdateState|scan|connect|centralManager|disconnected'
+names = 'openHFPThenBLE|stopHFPWarmup|updateHFPService|retryConnection|invalidateBLE|resumeBluetooth|centralManagerDidUpdateState|scan|connect|centralManager|disconnected'
 methods = re.findall(r'^    func (?:' + names + r')\b.*?^    }', source, re.M | re.S)
-assert len(methods) == 12, 'Production connection method set changed; review adapter coverage'
+assert len(methods) == 14, 'Production connection method set changed; review adapter coverage'
 fixture = (root / 'tools/mac-stickc-bridge/tests/reconnect.swift').read_text()
 assert fixture.count('// PRODUCTION_CONNECTION_METHODS') == 1
 binding = re.search(r'^    var deviceBindingConfigured: Bool \{.*?^    }', source, re.M | re.S)

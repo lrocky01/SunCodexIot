@@ -41,7 +41,13 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     var menuItem: NSStatusItem!
     var enabledItem: NSMenuItem!
     var armed = false, terminating = false
-    var openingHFP = false
+    var hfpWarmup: HFPWarmup?
+    var hfpRecovery: HFPWarmup?
+    var nextHFPRecovery = Date.distantPast
+    var lastHFPService: UInt8?
+    var bleAllowed = false
+    let audioSetupLimit: TimeInterval = 9
+    let controlSetupLimit: TimeInterval = 18
     var connectionGeneration: UInt64 = 0
     var reconnectWork: DispatchWorkItem?
     var session: UInt32?
@@ -119,7 +125,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
             self?.catalogQueue.async { [weak self] in _ = self?.catalog.scan() }
         }
         catalogQueue.async { _ = self.catalog.scan() }
-        // HFP service first, without opening SCO. Do not turn off Mac Bluetooth or erase bonds.
+        // Opening the central alone does not request a BLE connection.
         central = CBCentralManager(delegate: self, queue: .main)
         showWindow()
         refreshMaintenance()
@@ -133,7 +139,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         }
         startTelemetry()
         if CommandLine.arguments.contains("--input-diagnostics") { startInputDiagnostics() }
-        log("SunCodexIot 0.9.7; input v3 tilt supported; hardware-originated controller actions only; observe=\(observe); long-A release never submits")
+        log("SunCodexIot 0.9.12; input v3 tilt supported; hardware-originated controller actions only; observe=\(observe); long-A release never submits")
         log("Application path=\(Bundle.main.bundlePath); \(LaunchAtLogin.summary); routine logs capped at 8MiB")
     }
     func startInputDiagnostics() {
@@ -161,27 +167,61 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     }
     func openHFPThenBLE() {
         guard deviceBindingConfigured else { label("Configure your controller binding first"); return }
-        guard !terminating,central?.state == .poweredOn,peripheral==nil,!openingHFP else { return }
-        reconnectWork?.cancel(); reconnectWork=nil
-        openingHFP=true
-        let generation=connectionGeneration
-        DispatchQueue.global().async {
-            let result = IOBluetoothDevice(addressString: self.controllerAddress)?.openConnection()
-            DispatchQueue.main.async {
-                self.openingHFP=false
-                guard !self.terminating,self.peripheral==nil else { return }
-                guard generation==self.connectionGeneration else {
-                    self.openHFPThenBLE(); return
+        guard !terminating, central?.state == .poweredOn, peripheral == nil,
+              !bleAllowed, hfpWarmup == nil else { return }
+        reconnectWork?.cancel(); reconnectWork = nil
+        let attempt = HFPWarmup(address: controllerAddress)
+        hfpWarmup = attempt
+        log("Preparing target HFP output before BLE")
+        func startBLE(_ playing: Bool, _ reason: String) {
+            guard !terminating, central?.state == .poweredOn, hfpWarmup === attempt, !bleAllowed else { return }
+            bleAllowed = true
+            log("Starting BLE after HFP preparation: " + reason)
+            if playing {
+                // Release silent output even if BLE discovery or encryption never finishes.
+                DispatchQueue.main.asyncAfter(deadline: .now() + controlSetupLimit) { [weak self, weak attempt] in
+                    guard let self, let attempt, self.hfpWarmup === attempt else { return }
+                    self.stopHFPWarmup("BLE setup limit")
                 }
-                guard self.central?.state == .poweredOn else { return }
-                self.log("HFP service open=\(result.map(String.init) ?? "device missing")")
-                guard result == kIOReturnSuccess else {
-                    self.label("等待手柄开机")
-                    self.retryConnection(after:5)
-                    return
-                }
-                self.scan()
+            } else {
+                stopHFPWarmup("BLE fallback")
             }
+            scan()
+        }
+        attempt.start(startBLE)
+        DispatchQueue.main.asyncAfter(deadline: .now() + audioSetupLimit) {
+            startBLE(false, "audio preparation timed out")
+        }
+    }
+    func stopHFPWarmup(_ reason: String) {
+        guard let attempt = hfpWarmup else { return }
+        hfpWarmup = nil
+        attempt.stop()
+        log("HFP preparation ended: " + reason)
+    }
+    func updateHFPService(_ service: UInt8, controlReady: Bool, now: Date) {
+        if service != lastHFPService {
+            lastHFPService = service
+            log("Device HFP service=\(service) (3=ready)")
+        }
+        if service == 3 {
+            hfpRecovery?.stop()
+            hfpRecovery = nil
+            nextHFPRecovery = .distantPast
+            return
+        }
+        guard deviceBindingConfigured, service == 0, controlReady, status?.isNotifying == true, !terminating,
+              central?.state == .poweredOn, peripheral?.state == .connected,
+              notificationsReadyAt != .distantFuture, hfpWarmup == nil, hfpRecovery == nil,
+              session == nil, !finishing, now >= nextHFPRecovery else { return }
+        let attempt = HFPWarmup(address: controllerAddress)
+        hfpRecovery = attempt
+        nextHFPRecovery = now.addingTimeInterval(15)
+        log("Requesting HFP service recovery on existing BLE")
+        attempt.reconnectService { [weak self, weak attempt] opened in
+            guard let self, let attempt, self.hfpRecovery === attempt else { return }
+            self.hfpRecovery = nil
+            if !opened { self.log("HFP service recovery request failed") }
         }
     }
     func retryConnection(after delay: TimeInterval) {
@@ -197,6 +237,10 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     }
     func invalidateBLE(_ reason: String, cancel: Bool) {
         connectionGeneration &+= 1
+        bleAllowed = false
+        stopHFPWarmup(reason)
+        hfpRecovery?.stop(); hfpRecovery = nil
+        nextHFPRecovery = .distantPast; lastHFPService = nil
         reconnectWork?.cancel();reconnectWork=nil
         abort(reason)
         let old=peripheral
@@ -381,7 +425,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     func refreshMaintenance() {
         loginItem?.state=LaunchAtLogin.enabled ? .on:(LaunchAtLogin.pending ? .mixed:.off)
         panel?.updateMaintenance(enabled: LaunchAtLogin.enabled, pending: LaunchAtLogin.pending,
-            version: "0.9.7", logStatus: routineLog.status)
+            version: "0.9.12", logStatus: routineLog.status)
     }
     @objc func toggleLoginItem() {
         do {
@@ -433,7 +477,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         else { central.scanForPeripherals(withServices: [serviceID]) }
     }
     func connect(_ device: CBPeripheral) {
-        guard !terminating,central?.state == .poweredOn,peripheral == nil else { return }
+        guard !terminating, central?.state == .poweredOn, bleAllowed, peripheral == nil else { return }
         reconnectWork?.cancel();reconnectWork=nil
         peripheral = device; device.delegate = self; central.stopScan(); central.connect(device)
         label("连接中")
@@ -492,6 +536,7 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         if let error = error { log("Subscribe failed \(error)"); label("BLE加密失败"); return }
         if status?.isNotifying == true && ptt?.isNotifying == true && input?.isNotifying == true && notificationsReadyAt == .distantFuture {
             log("Encrypted status + PTT + controller notifications enabled")
+            stopHFPWarmup("encrypted controls ready")
             gate.reset(); notificationsReadyAt = Date(); label(armed ? "就绪" : (observe ? "观察模式" : "未启用"))
             prepareTitle();publishTelemetry()
         }
@@ -551,8 +596,10 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
         if characteristic.uuid == statusID {
             let b = [UInt8](data)
             guard b.count == 20, b[0] == 2, b[4] & 0x40 != 0 else { label("固件协议不匹配"); abort("协议不匹配"); return }
-            panel?.updateLinks(audio: b[2] == 3, control: b[4]&3 == 3)
+            let controlReady = b[4]&3 == 3
+            panel?.updateLinks(audio: b[2] == 3, control: controlReady)
             audioCode = b[3]; lastStatus = Date()
+            updateHFPService(b[2], controlReady: controlReady, now: lastStatus)
             if audioCode != lastAudioLog {
                 lastAudioLog = audioCode
                 log("Device audio=\(audioCode) source=\(b[1]) BLEflags=\(b[4])")
@@ -676,6 +723,8 @@ final class Bridge: NSObject, NSApplicationDelegate, CBCentralManagerDelegate, C
     }
     @objc func quitBridge() {
         guard !terminating else { return }; terminating = true; armed = false
+        stopHFPWarmup("app exit")
+        hfpRecovery?.stop(); hfpRecovery = nil
         reconnectWork?.cancel();reconnectWork=nil
         quotaReader.stop();desktopObserver.stop()
         if let id = session { send(0x11, session: id) }
@@ -819,7 +868,7 @@ if CommandLine.arguments.contains("--check-telemetry") {
     observer.stop();quota.stop();RunLoop.current.run(until:Date().addingTimeInterval(1.5));exit(0)
 }
 if CommandLine.arguments.contains("--help") {
-    print("SunCodexIot 0.9.7: input v1/v3; joystick/click/tilt; physical A short accepts prediction into empty focused composer or submits an existing draft; A hold dictates without auto-submit; B short opens completed local chats. --observe never posts input or opens chats. --check-completions lists lifecycle metadata only. Startup DISARMED; macOS14.2+; Hold shortcut=Control+Option+Shift+D. Login startup uses SMAppService; routine logs capped at 8MiB. --login-status is read-only.")
+    print("SunCodexIot 0.9.12: input v1/v3; joystick/click/tilt; physical A short accepts prediction into empty focused composer or submits an existing draft; A hold dictates without auto-submit; B short opens completed local chats. --observe never posts input or opens chats. --check-completions lists lifecycle metadata only. Startup DISARMED; macOS14.2+; Hold shortcut=Control+Option+Shift+D. Login startup uses SMAppService; routine logs capped at 8MiB. --login-status is read-only.")
     exit(0)
 }
 if CommandLine.arguments.contains("--login-status") {

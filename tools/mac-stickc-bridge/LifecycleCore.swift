@@ -5,15 +5,19 @@ struct LifecycleProjection {
     private(set) var turn: UUID?
     private(set) var state: CodexRunState = .unknown
     private(set) var eventAt = Date.distantPast
+    // Only a tail containing no lifecycle evidence may borrow a baseline.
+    // A partial record, an error or an explicit invalidation must stay unknown.
+    private(set) var missingBaseline = true
     private var ended = [UUID]()
     private let fractional = ISO8601DateFormatter()
     private let plain = ISO8601DateFormatter()
     init() { fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds] }
-    mutating func invalidate() { state = .unknown }
+    mutating func invalidate() { state = .unknown; missingBaseline = false }
     mutating func consume(_ row: [String: Any]) {
         guard row["type"] as? String == "event_msg", let payload = row["payload"] as? [String: Any],
               let kind = payload["type"] as? String,
               ["task_started", "task_complete", "turn_aborted", "task_failed", "error", "shutdown_complete"].contains(kind) else { return }
+        missingBaseline = false
         guard let timestamp = row["timestamp"] as? String,
               let at = fractional.date(from: timestamp) ?? plain.date(from: timestamp) else { invalidate(); return }
         guard at >= eventAt else { return }
